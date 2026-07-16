@@ -27,8 +27,8 @@ cli_options = [
     '--temperature', '--length_penalty', '--num_beams', 
     '--repetition_penalty', '--top_k', '--top_p', 
     '--speed', '--enable_text_splitting', '--text_temp',
-    '--waveform_temp', '--output_dir', '--version', 
-    '--docker_device', '--workflow', '--help'
+    '--waveform_temp', '--output_dir', '--version',
+    '--docker_device', '--workflow', '--workers', '--help'
 ]
 
 workflow_id = 'ba800d22-ee51-11ef-ac34-d4ae52cfd9ce'
@@ -187,6 +187,8 @@ if DEVICE_SYSTEM == systems['WINDOWS']:
 max_upload_size = '6GB' # MB or GB
 tmp_expire = 60 # days
 max_ebook_textarea_length = 1024 # chars
+max_tts_workers = 8 # hard cap for --workers
+default_workers = max(1, min(max_tts_workers, int(os.environ.get('E2A_WORKERS', '1') or 1))) # parallel TTS workers; overridable with E2A_WORKERS env var (used by GUI mode too)
 
 # ---------------------------------------------------------------------
 # Interface configuration
