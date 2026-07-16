@@ -69,6 +69,11 @@ class TTSWorkerPool:
                         break
                 if len(self.workers) > 1:
                     print(f'TTSWorkerPool: {len(self.workers)} parallel TTS workers ready.')
+        # let cleanup_models_cache() know which extra cache keys are in use
+        try:
+            session['model_worker_caches'] = [f"{session['model_cache']}~w{n}" for n in range(1, len(self.workers))]
+        except Exception:
+            pass
 
     def _parallel_unsupported_reason(self)->str|None:
         if self.session.get('tts_engine') not in PARALLEL_SAFE_ENGINES:
@@ -120,13 +125,15 @@ class TTSWorkerPool:
     def convert_sentence2audio(self, sentence_file:str, sentence:str, **kwargs)->tuple:
         return self.workers[0].convert_sentence2audio(sentence_file, sentence, **kwargs)
 
-    def convert_batch(self, jobs:list, block_voice:str|None, should_cancel:Callable[[], bool], on_done:Callable[[int, str], None])->tuple:
+    def convert_batch(self, jobs:list, block_voice:str|None, should_cancel:Callable[[], bool], on_done:Callable[[int, str], None], sequential:bool=False)->tuple:
         # jobs: list of (idx, sentence, sentence_file), any order of completion.
         # on_done(idx, sentence) is called from this (caller's) thread only.
+        # sequential=True forces in-order conversion on worker 0 (needed when
+        # inline [voice:] spans make sentence order significant).
         # Returns (success, error).
         if not jobs:
             return True, None
-        if self.num_workers == 1 or len(jobs) == 1:
+        if sequential or self.num_workers == 1 or len(jobs) == 1:
             for idx, sentence, sentence_file in jobs:
                 if should_cancel():
                     return False, 'Conversion Cancelled'

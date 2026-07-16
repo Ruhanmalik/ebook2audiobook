@@ -46,7 +46,7 @@ from lib.classes.voice_extractor import VoiceExtractor
 from lib.classes.non_text_filter import NonTextFilter
 #from lib.classes.redirect_console import RedirectConsole
 from lib.classes.argos_translator import ArgosTranslator
-from lib.classes.tts_manager import TTSManager
+from lib.classes.tts_worker_pool import TTSWorkerPool
 from lib.classes.tts_engines.common.audio import get_audiolist_duration, get_audio_duration
 from lib.classes.tts_engines.common.utils import build_vtt_file
 
@@ -171,6 +171,7 @@ class SessionContext:
             "ebook_mode": ebook_modes['SINGLE'],
             "blocks_preview": False,
             "device": default_device,
+            "workers": default_workers,
             "tts_engine": default_tts_engine,
             "fine_tuned": default_fine_tuned,
             "model_cache": None,
@@ -2541,7 +2542,7 @@ def convert_chapters2audio(session_id:str)->bool:
         if session['cancellation_requested']:
             return False
         print(f'*********** Session: {session_id} **************\n{session_info}')
-        tts_manager = TTSManager(session)
+        tts_manager = TTSWorkerPool(session, session.get('workers') or 1)
         blocks_current = session['blocks_current']
         blocks = blocks_current['blocks']
         block_resume = blocks_current['block_resume']
@@ -2600,6 +2601,7 @@ def convert_chapters2audio(session_id:str)->bool:
         ch_num = 0
         last_save_time = time.monotonic()
         baseline_initialized = False
+        open_voice_spans = 0
         msg = (f'---------<br/>'
                f"{session['filename_noext']}<br/>"
                f"A total of {total_chapters} {'block' if total_chapters <= 1 else 'blocks'} "
@@ -2656,39 +2658,68 @@ def convert_chapters2audio(session_id:str)->bool:
                 save_db_stamp(session_id)
                 converted = False
                 block_voice = block.get('voice') or session.get('voice')
+                pending = []
+                done = set(j for j in range(block_len) if j not in valid_idx)
                 for j in range(block_len):
-                    if session['cancellation_requested']:
-                        msg = 'Conversion Cancelled'
-                        return False
-                    sentence = sentences[j].strip()
                     if j in valid_idx:
                         if j >= start_sentence or j in missing_sentences:
-                            if j == start_sentence and start_sentence > 0:
-                                show_alert(session_id, {'type': 'info', 'msg': f'*** Resuming from sentence {global_sent} ***'})
                             sentence_file = os.path.join(block_dir, f'{j}.{default_audio_proc_format}')
-                            run, error = tts_manager.convert_sentence2audio(sentence_file, sentence, block_voice=block_voice)
-                            if not run:
-                                show_alert(session_id, {'type': 'warning', 'msg': error})
-                                return False
-                            converted = True
-                            blocks_current['sentence_resume'] = j
-                            now = time.monotonic()
-                            if not baseline_initialized:
-                                session['blocks_current'] = blocks_current
-                                session['blocks_saved'] = copy.deepcopy(blocks_current)
-                                save_json_blocks(session_id, 'blocks_saved')
-                                baseline_initialized = True
-                            elif now - last_save_time >= 5:
-                                session['blocks_current'] = blocks_current
-                                save_db_stamp(session_id)
-                                last_save_time = now
-                        global_sent += 1
-                        total_progress = (t.n + 1) / total_sentences
-                        if session['is_gui_process']:
-                            progress_bar(progress=total_progress, desc=f'{ebook_name} - {sentence}')
-                        t.set_description(f'{total_progress * 100:.2f}%')
-                        print(f' : {sentence}')
-                        t.update(1)
+                            pending.append((j, sentences[j].strip(), sentence_file))
+                        else:
+                            done.add(j)
+                            global_sent += 1
+                            t.update(1)
+                # inline [voice:]…[/voice] spans carry engine state across
+                # sentences (and across blocks when left open), so those
+                # sentences must be converted in order on a single worker;
+                # only sentences converted in this run execute their tags
+                block_opens = sum(s.count('[voice:') for _, s, _ in pending)
+                block_closes = sum(s.count('[/voice]') for _, s, _ in pending)
+                sequential = open_voice_spans > 0 or block_opens > 0
+                resume_ptr = -1
+                while resume_ptr + 1 < block_len and resume_ptr + 1 in done:
+                    resume_ptr += 1
+                if pending and start_sentence > 0:
+                    show_alert(session_id, {'type': 'info', 'msg': f'*** Resuming from sentence {global_sent} ***'})
+
+                def _on_sentence_done(idx:int, sentence:str)->None:
+                    nonlocal converted, global_sent, baseline_initialized, last_save_time, resume_ptr
+                    converted = True
+                    done.add(idx)
+                    while resume_ptr + 1 < block_len and resume_ptr + 1 in done:
+                        resume_ptr += 1
+                    blocks_current['sentence_resume'] = max(0, resume_ptr)
+                    now = time.monotonic()
+                    if not baseline_initialized:
+                        session['blocks_current'] = blocks_current
+                        session['blocks_saved'] = copy.deepcopy(blocks_current)
+                        save_json_blocks(session_id, 'blocks_saved')
+                        baseline_initialized = True
+                    elif now - last_save_time >= 5:
+                        session['blocks_current'] = blocks_current
+                        save_db_stamp(session_id)
+                        last_save_time = now
+                    global_sent += 1
+                    total_progress = (t.n + 1) / total_sentences
+                    if session['is_gui_process']:
+                        progress_bar(progress=total_progress, desc=f'{ebook_name} - {sentence}')
+                    t.set_description(f'{total_progress * 100:.2f}%')
+                    print(f' : {sentence}')
+                    t.update(1)
+
+                run, error = tts_manager.convert_batch(
+                    pending,
+                    block_voice,
+                    should_cancel=lambda: session['cancellation_requested'],
+                    on_done=_on_sentence_done,
+                    sequential=sequential
+                )
+                if not run:
+                    if session['cancellation_requested']:
+                        return False
+                    show_alert(session_id, {'type': 'warning', 'msg': error})
+                    return False
+                open_voice_spans = max(0, open_voice_spans + block_opens - block_closes)
                 sent_end = global_sent - 1
                 show_alert(session_id, {'type': 'info', 'msg': f'End of Chapter {ch_num} (block {x})'})
                 if converted or block_changed or missing_sentences:
@@ -3420,6 +3451,7 @@ def convert_ebook(args:dict)->tuple:
             session['output_channel'] = str(args['output_channel'])
             session['output_split'] = bool(args['output_split'])
             session['output_split_hours'] = args['output_split_hours']if args['output_split_hours'] is not None else default_output_split_hours
+            session['workers'] = max(1, int(args.get('workers') or default_workers))
             session['model_cache'] = f"{session['tts_engine']}-{session['fine_tuned']}"
             session['session_dir'] = os.path.join(tmp_dir, f'proc-{session_id}')
             session['status'] = status_tags['EDIT'] if session['blocks_preview'] else status_tags['CONVERTING'] 
@@ -3876,7 +3908,7 @@ def cleanup_models_cache()->None:
         active_models = {
             cache
             for session in context.sessions.values()
-            for cache in (session.get('model_cache'), session.get('model_zs_cache'), session.get('stanza_cache'))
+            for cache in (session.get('model_cache'), session.get('model_zs_cache'), session.get('stanza_cache'), *(session.get('model_worker_caches') or []))
             if cache is not None
         }
         for key in list(loaded_tts.keys()):
