@@ -2669,12 +2669,21 @@ def convert_chapters2audio(session_id:str)->bool:
                             done.add(j)
                             global_sent += 1
                             t.update(1)
+                if t.n > 0:
+                    t.set_description(f'{(t.n / total_sentences) * 100:.2f}%')
                 # inline [voice:]…[/voice] spans carry engine state across
                 # sentences (and across blocks when left open), so those
                 # sentences must be converted in order on a single worker;
                 # only sentences converted in this run execute their tags
-                block_opens = sum(s.count('[voice:') for _, s, _ in pending)
-                block_closes = sum(s.count('[/voice]') for _, s, _ in pending)
+                block_opens = 0
+                block_closes = 0
+                for _, s, _ in pending:
+                    for m_sml in SML_TAG_PATTERN.finditer(s):
+                        if m_sml.group('tag') == 'voice':
+                            if m_sml.group('close'):
+                                block_closes += 1
+                            else:
+                                block_opens += 1
                 sequential = open_voice_spans > 0 or block_opens > 0
                 resume_ptr = -1
                 while resume_ptr + 1 < block_len and resume_ptr + 1 in done:
@@ -2688,7 +2697,11 @@ def convert_chapters2audio(session_id:str)->bool:
                     done.add(idx)
                     while resume_ptr + 1 < block_len and resume_ptr + 1 in done:
                         resume_ptr += 1
-                    blocks_current['sentence_resume'] = max(0, resume_ptr)
+                    # never regress the stamp below start_sentence: with
+                    # out-of-order completion resume_ptr may lag behind
+                    # sentences already validated by a previous run
+                    if resume_ptr >= 0:
+                        blocks_current['sentence_resume'] = max(start_sentence, resume_ptr)
                     now = time.monotonic()
                     if not baseline_initialized:
                         session['blocks_current'] = blocks_current
@@ -3451,7 +3464,7 @@ def convert_ebook(args:dict)->tuple:
             session['output_channel'] = str(args['output_channel'])
             session['output_split'] = bool(args['output_split'])
             session['output_split_hours'] = args['output_split_hours']if args['output_split_hours'] is not None else default_output_split_hours
-            session['workers'] = max(1, int(args.get('workers') or default_workers))
+            session['workers'] = max(1, min(max_tts_workers, int(args.get('workers') or default_workers)))
             session['model_cache'] = f"{session['tts_engine']}-{session['fine_tuned']}"
             session['session_dir'] = os.path.join(tmp_dir, f'proc-{session_id}')
             session['status'] = status_tags['EDIT'] if session['blocks_preview'] else status_tags['CONVERTING'] 

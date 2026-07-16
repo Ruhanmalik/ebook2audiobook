@@ -188,7 +188,11 @@ max_upload_size = '6GB' # MB or GB
 tmp_expire = 60 # days
 max_ebook_textarea_length = 1024 # chars
 max_tts_workers = 8 # hard cap for --workers
-default_workers = max(1, min(max_tts_workers, int(os.environ.get('E2A_WORKERS', '1') or 1))) # parallel TTS workers; overridable with E2A_WORKERS env var (used by GUI mode too)
+try:
+    # parallel TTS workers; overridable with E2A_WORKERS env var (used by GUI mode too)
+    default_workers = max(1, min(max_tts_workers, int(os.environ.get('E2A_WORKERS', '1'))))
+except (TypeError, ValueError):
+    default_workers = 1
 
 # ---------------------------------------------------------------------
 # Interface configuration

@@ -228,8 +228,8 @@ SML tags available:
     headless_optional_group.add_argument(cli_options[27], type=float, default=default_engine_settings[TTS_ENGINES['BARK']]['waveform_temp'], help=f"""(bark only, optional) Waveform Temperature for the model. 
     Default to config.json model.""")
     headless_optional_group.add_argument(cli_options[28], type=str, help=f'''(Optional) Path to the output directory. Default is set in ./lib/conf.py''')
-    headless_optional_group.add_argument(cli_options[32], type=int, default=default_workers, help=f'''(Optional) Number of parallel TTS workers (xtts, bark, yourtts only). Each worker loads its own
-    copy of the model, so VRAM/RAM usage grows accordingly; the value is reduced automatically if memory is short.
+    headless_optional_group.add_argument(cli_options[32], type=int, default=default_workers, help=f'''(Optional) Number of parallel TTS workers (xtts only for now). Each worker loads its own
+    copy of the model, so VRAM/RAM usage grows accordingly; the value is reduced automatically if memory is short (max {max_tts_workers}).
     Default is {default_workers} (can also be set with the E2A_WORKERS environment variable, which applies to GUI mode too).''')
     headless_optional_group.add_argument(cli_options[29], action='version', version=f'ebook2audiobook version {prog_version}', help='''Show the version of the script and exit''')
     headless_optional_group.add_argument(cli_options[30], action='store_true', help=argparse.SUPPRESS)

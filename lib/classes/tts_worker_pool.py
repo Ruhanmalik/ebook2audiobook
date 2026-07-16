@@ -8,11 +8,14 @@ from lib.classes.tts_manager import TTSManager
 from lib.conf import devices, max_tts_workers
 from lib.conf_models import TTS_ENGINES
 
-# Engines whose loaded_tts cache key stays derived from session['model_cache'],
-# so a per-worker key suffix yields an independent model copy per worker.
-# The other engines override tts_key with the model path, which would make all
-# workers share one (non thread-safe) model instance.
-PARALLEL_SAFE_ENGINES = (TTS_ENGINES['XTTS'], TTS_ENGINES['BARK'], TTS_ENGINES['YOURTTS'])
+# Engines whose loaded_tts cache key stays derived from session['model_cache']
+# (so a per-worker key suffix yields an independent model copy per worker) AND
+# whose per-sentence path touches no shared mutable files. Bark is excluded
+# because it lazily writes a shared speaker-prompt .npz on the first tts()
+# call; yourtts is excluded until its cloning path is audited the same way.
+# The remaining engines override tts_key with the model path, which would make
+# all workers share one (non thread-safe) model instance.
+PARALLEL_SAFE_ENGINES = (TTS_ENGINES['XTTS'],)
 
 class WorkerSessionView:
     # Read/write proxy to the real session dict with a few per-worker
@@ -93,23 +96,35 @@ class TTSWorkerPool:
             return 0.0
 
     def _free_memory_gb(self)->float:
-        try:
-            if self.session.get('device') == devices['CPU']['proc']:
+        gb = 0.0
+        if self.session.get('device') != devices['CPU']['proc']:
+            try:
+                from lib.classes.vram_detector import VRAMDetector
+                vram_dict = VRAMDetector().detect_vram(self.session['device'], self.session['script_mode'])
+                gb = float(vram_dict.get('free_vram_gb', 0) or 0)
+            except Exception:
+                gb = 0.0
+        if gb <= 0:
+            # CPU device, unified memory (mps) or a backend the detector
+            # cannot read: fall back to available system RAM
+            try:
                 import psutil
-                return psutil.virtual_memory().available / (1024 ** 3)
-            from lib.classes.vram_detector import VRAMDetector
-            vram_dict = VRAMDetector().detect_vram(self.session['device'], self.session['script_mode'])
-            return float(vram_dict.get('free_vram_gb', 0) or 0)
-        except Exception:
-            return 0.0
+                gb = psutil.virtual_memory().available / (1024 ** 3)
+            except Exception:
+                gb = 0.0
+        return gb
 
     def _clamp_by_memory(self, requested:int)->int:
         model_gb = self._model_size_gb()
         if model_gb <= 0:
-            return requested
+            # engine size not measurable (e.g. non-torch model): assume a
+            # conservative size instead of skipping the clamp
+            model_gb = 2.0
         free_gb = self._free_memory_gb()
         if free_gb <= 0:
-            return requested
+            # memory state unknown: fail closed, no extra workers
+            print('TTSWorkerPool: cannot determine available memory, parallel workers disabled.')
+            return 1
         # each extra worker needs a model copy plus activation headroom
         per_worker_gb = model_gb + 0.5
         extra = int(max(0.0, free_gb - 1.0) // per_worker_gb)
@@ -143,12 +158,13 @@ class TTSWorkerPool:
                 on_done(idx, sentence)
             return True, None
         # prewarm the block voice on each worker sequentially: the first
-        # _set_voice() call may create files on disk and must not race
-        if block_voice is not None:
-            for worker in self.workers:
-                voice, error = worker.set_voice(block_voice)
-                if voice is None and error is not None:
-                    return False, error
+        # _set_voice() call may create files on disk and mutate shared caches
+        # (even for a None voice, which resolves to the engine default), so it
+        # must not race
+        for worker in self.workers:
+            voice, error = worker.set_voice(block_voice)
+            if voice is None and error is not None:
+                return False, error
         idle = queue.Queue()
         for worker in self.workers:
             idle.put(worker)
@@ -176,8 +192,9 @@ class TTSWorkerPool:
                         first_error = error or 'convert_batch() unknown error'
                     abort.set()
                     continue
-                if not abort.is_set():
-                    on_done(idx, sentence)
+                # successful sentences are credited even after an abort:
+                # their audio files are complete and must count for resume
+                on_done(idx, sentence)
         if first_error:
             return False, first_error
         return True, None
